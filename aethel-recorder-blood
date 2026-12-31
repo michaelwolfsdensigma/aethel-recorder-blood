@@ -1,0 +1,7 @@
+#!/bin/sh
+# Start the Blood edition of the recorder. Builds it first if the source is newer.
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+if [ ! -x build/recorder-blood ] || [ -n "$(find app lib workspace.blood -newer build/recorder-blood -type f | head -n 1)" ]; then
+    mkdir -p build && blood build app.main -o build/recorder-blood || exit 1
+fi
+exec build/recorder-blood "$@"

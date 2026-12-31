@@ -1,0 +1,92 @@
+namespace app
+
+priv fn tone(frames: u64, channels: u64) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    for i in 0..frames {
+        let v = ((i.to_f64()*0.0576).sin()*8000.0+8000.0).to_u64()
+        for _ in 0..channels { d.push((v%256).to_u8()); d.push((v/256).to_u8()) }
+    }
+    d
+}
+test "microphones: the chosen one first, playback monitors left out" {
+    let json = "[{\"name\":\"a.monitor\",\"description\":\"M\"},{\"name\":\"b\",\"description\":\"Built-in\"},{\"name\":\"c\",\"description\":\"USB\"}]"
+    let mics = find_mics(json,"c")
+    assert mics.len() == 2 && mics[0].label == "USB" && mics[1].id == "b"
+    assert find_mics("not json","c").is_empty()
+}
+test "rescue saves a left-over take as an exact WAV and clears the working file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        std.sys.Fs.make_dir_all(work_dir(dir))?
+        let sound = tone(48000,2)
+        std.sys.Fs.write("${work_dir(dir)}/20270101_120000.2ch.raw",sound)?
+        let got = rescue(dir)?
+        assert got.len() == 1 && got[0].name == "rescued_20270101_120000.wav"
+        assert got[0].ms == 1000 && got[0].channels == "stereo"
+        let file = std.sys.Fs.read(got[0].path)?
+        assert file.len() == sound.len()+44
+        assert file[44..file.len()].to_vec() == sound
+        assert std.sys.Fs.list(work_dir(dir))?.is_empty()
+        assert rescue(dir)?.is_empty()
+    }
+}
+test "two sources of different lengths are mixed and nothing is cut" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        std.sys.Fs.make_dir_all(work_dir(dir))?
+        let a = tone(48000,1)
+        std.sys.Fs.write("${work_dir(dir)}/x.1ch.raw",a)?
+        std.sys.Fs.write("${work_dir(dir)}/x.1ch.second.raw",a[0..48000].to_vec())?
+        let got = rescue(dir)?
+        assert got.len() == 1 && got[0].ms == 1000
+        let file = std.sys.Fs.read(got[0].path)?
+        assert sample_at(file,44+2000) == sample_at(a,2000)
+        assert sample_at(file,44+90000) == sample_at(a,90000)/2
+        assert std.sys.Fs.list(work_dir(dir))?.is_empty()
+    }
+}
+test "every format saves, and a taken name is never overwritten" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        std.sys.Fs.make_dir_all(work_dir(dir))?
+        for kind in formats() {
+            let e = engine(dir)
+            defer Engine.close(move e)
+            e.channels = 1
+            e.feeds.push(Feed { path: "${work_dir(dir)}/y.1ch.raw" })
+            for want in ["y","y_2"] {
+                std.sys.Fs.write("${work_dir(dir)}/y.1ch.raw",tone(48000,1))?
+                e.feeds = [Feed { path: "${work_dir(dir)}/y.1ch.raw" }]
+                let got = e.save(kind,"y")?
+                assert got is .Some(_)
+                if got is .Some(take) {
+                    assert take.name == "$want.${suffix(kind)}" && take.format == kind
+                    assert std.sys.Fs.stat(take.path)?.len > 1000
+                }
+            }
+        }
+        assert std.sys.Fs.list(work_dir(dir))?.is_empty()
+    }
+}
+test "a failed save keeps the working file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        let e = engine(dir)
+        defer Engine.close(move e)
+        std.sys.Fs.write("$dir/z.raw",tone(4800,1))?
+        e.feeds.push(Feed { path: "$dir/z.raw" })
+        // A folder in the way of the finished part makes the save fail.
+        std.sys.Fs.make_dir_all("$dir/z.raw.part.flac/x")?
+        let failed = try { let _ = e.save("FLAC","z")?; false } catch { std.sys.IoError { .. } => true }
+        assert failed
+        assert std.sys.Fs.stat("$dir/z.raw")?.len == 9600 && e.feeds.len() == 1
+    }
+}

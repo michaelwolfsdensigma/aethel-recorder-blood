@@ -1,0 +1,374 @@
+namespace app
+
+priv const MIN_W: u64 = 64
+priv const MIN_H: u64 = 23
+priv const MAX_W: u64 = 96
+priv const MAX_H: u64 = 34
+/// How far above and below the usual pitch the coach draws, in semitones.
+priv const REACH: f64 = 8.0
+
+// Same seven-segment shapes as the present recorder's digits.py.
+priv fn glyph(c: str) -> Vec<str> {
+    match c {
+        "0" => ["██████","██  ██","██  ██","██  ██","██████"]
+        "1" => ["   ██ ","  ███ ","   ██ ","   ██ ","  ████"]
+        "2" => ["██████","    ██","██████","██    ","██████"]
+        "3" => ["██████","    ██"," █████","    ██","██████"]
+        "4" => ["██  ██","██  ██","██████","    ██","    ██"]
+        "5" => ["██████","██    ","██████","    ██","██████"]
+        "6" => ["██████","██    ","██████","██  ██","██████"]
+        "7" => ["██████","    ██","   ██ ","  ██  ","  ██  "]
+        "8" => ["██████","██  ██","██████","██  ██","██████"]
+        "9" => ["██████","██  ██","██████","    ██","██████"]
+        ":" => ["  ","██","  ","██","  "]
+        _ => ["  ","  ","  ","  ","██"]
+    }
+}
+priv fn block(eighths: u64) -> str {
+    let marks: Vec<str> = [" ","▁","▂","▃","▄","▅","▆","▇","█"]
+    marks[batatui.min(eighths,8)].clone()
+}
+priv fn put(mut b: batatui.Buffer, x: u64, y: u64, w: u64, s: str, st: batatui.Style) {
+    let _ = b.write(batatui.rect(x,y,w,1),s,st)
+}
+priv fn rule(mut b: batatui.Buffer, a: batatui.Rect, y: u64, name: str) {
+    put(mut b,a.x,y,a.w,batatui.repeat("─",a.w),on_ink(bronze_dark()))
+    put(mut b,a.x+2,y,batatui.sub(a.w,2)," $name ",bold(bronze()))
+}
+/// Long device names lose their tails, so format and channels always show.
+priv fn short(s: str, room: u64) -> str {
+    if batatui.width(s) <= room { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let next = std.text.next_grapheme(s,i)
+        if batatui.width(out)+batatui.width(s[i..next]) >= room { break }
+        out.push(s[i..next])
+        i = next
+    }
+    "$out…"
+}
+priv fn draw_status(mut b: batatui.Buffer, a: batatui.Rect, r: Recorder) {
+    b.paint(a,batatui.Style { bg: panel() })
+    let (led, word, colour) = match r.state {
+        .Ready => ("●", "READY", verd_light())
+        .Recording => ("●", "RECORDING", if r.blink { ember() } else { bronze_dark() })
+        .Paused => ("‖", "PAUSED", brass_light())
+    }
+    let bg = batatui.Style { bg: panel(), add: batatui.BOLD }
+    put(mut b,a.x+1,a.y,2,led,batatui.Style { fg: colour, ..bg })
+    let text = if r.state == .Recording { ember() } else { parchment() }
+    put(mut b,a.x+3,a.y,12,word,batatui.Style { fg: text, ..bg })
+    let kinds = formats()
+    let channels = channel_word(r.channels())
+    b.label(batatui.rect(a.x+16,a.y,batatui.sub(a.w,17),1),"${short(r.source_text(),34)} · ${kinds[r.format]} · $channels",
+        .Right,batatui.Style { fg: brass_light(), bg: panel() })
+}
+priv fn draw_clock(mut b: batatui.Buffer, a: batatui.Rect, r: Recorder) {
+    let time = clock_text(r.ms)
+    let total: u64 = 0
+    for i in 0..time.len() { total += batatui.width(glyph(time[i..i+1])[0])+1 }
+    let x = a.x+batatui.sub(a.w,batatui.sub(total,1))/2
+    for at in 0..time.len() {
+        let rows = glyph(time[at..at+1])
+        for i in 0..5 {
+            // Lit from above, so the brass looks struck and not flat.
+            let shade = i.to_f64()/4.0
+            let colour = if r.state == .Ready { mix(brass_dark(),bronze_dark(),shade) }
+                else { mix(parch_light(),brass(),0.25+shade*0.75) }
+            put(mut b,x,a.y+i,batatui.sub(a.right(),x),rows[i],bold(colour))
+        }
+        x += batatui.width(rows[0])+1
+    }
+}
+priv fn draw_meter(mut b: batatui.Buffer, a: batatui.Rect, r: Recorder) {
+    let w = batatui.sub(a.w,12)
+    if w < 10 { return }
+    let lit = (meter_pos(r.level)*w.to_f64()+0.5).to_u64()
+    let peak = batatui.min((meter_pos(r.peak)*w.to_f64()).to_u64(),w-1)
+    for i in 0..w {
+        let colour = meter_colour(i.to_f64()/w.to_f64())
+        let dark = mix(colour,ink(),0.72)
+        for row in 0..2 {
+            if r.peak > 0.001 && i == peak { b.set(a.x+i,a.y+row,"┃",bold(parch_light())) }
+            else if i < lit { b.set(a.x+i,a.y+row,"█",on_ink(colour)) }
+            else { b.set(a.x+i,a.y+row,"─",on_ink(dark)) }
+        }
+    }
+    b.label(batatui.rect(a.x+w,a.y,12,1),db_text(r.peak),.Right,bold(brass_light()))
+    b.label(batatui.rect(a.x+w,a.y+1,12,1),"peak",.Right,on_ink(brass_dark()))
+    for mark in [60u64,40,20,10,6,0] {
+        let label = if mark == 0 { "0" } else { "-$mark" }
+        let at = (60-mark)*w/60
+        put(mut b,a.x+batatui.min(at,w-1),a.y+2,3,label,on_ink(brass_dark()))
+    }
+}
+/// The newest sound is on the right. The wave is mirrored about its middle.
+priv fn draw_wave(mut b: batatui.Buffer, a: batatui.Rect, r: Recorder) {
+    let half = a.h/2
+    if half == 0 { return }
+    let n = r.history.len()
+    for i in 0..a.w {
+        let from_right = a.w-i
+        let v = if from_right <= n { wave_pos(r.history[n-from_right]) } else { 0.0 }
+        // Older sound fades toward the ink on the left.
+        let age = 0.3+0.7*(i+1).to_f64()/a.w.to_f64()
+        let colour = mix(ink(),meter_colour(0.25+v*0.75),age)
+        let eighths = (std.num.clamp(v,0.0,1.0)*(half*8).to_f64()+0.5).to_u64()
+        if from_right <= n { eighths = batatui.max(eighths,1) }
+        for row in 0..half {
+            let fill = batatui.min(batatui.sub(eighths,row*8),8)
+            if fill == 0 { continue }
+            b.set(a.x+i,a.y+half-1-row,block(fill),on_ink(colour))
+            // No blocks hang from the top, so draw the gap in ink on colour.
+            b.set(a.x+i,a.y+half+row,block(8-fill),batatui.Style { fg: ink(), bg: colour })
+        }
+    }
+    if n == 0 { put(mut b,a.x,a.y+half-1,a.w,batatui.repeat("▁",a.w),on_ink(verd_dark())) }
+}
+priv fn draw_takes(mut b: batatui.Buffer, a: batatui.Rect, r: Recorder) {
+    if r.takes.is_empty() {
+        put(mut b,a.x+2,a.y,batatui.sub(a.w,2),"Nothing yet. Press Space to begin.",on_ink(verdigris()))
+        return
+    }
+    let first = batatui.sub(r.picked+1,a.h)
+    for row in 0..batatui.min(a.h,r.takes.len()-first) {
+        let take = r.takes[first+row]
+        let here = first+row == r.picked
+        let bg = if here { panel() } else { ink() }
+        let st = batatui.Style { fg: if here { parch_light() } else { parchment() }, bg }
+        b.paint(batatui.rect(a.x,a.y+row,a.w,1),batatui.Style { bg })
+        put(mut b,a.x,a.y+row,2,if here { "❧" } else { " " },batatui.Style { fg: brass_light(), bg })
+        put(mut b,a.x+2,a.y+row,batatui.sub(a.w,32),take.name,st)
+        b.label(batatui.rect(a.x+batatui.sub(a.w,29),a.y+row,28,1),"${take.format} ${take.channels}   ${clock_text(take.ms)}",
+            .Right,batatui.Style { fg: brass_light(), bg })
+    }
+}
+priv fn draw_keys(mut b: batatui.Buffer, a: batatui.Rect) {
+    let keys: Vec<(str,str)> = [("Space","Rec"),("S","Save"),("X","Drop"),("V","Voice"),("D","Mic"),
+        ("A","App"),("B","Both"),("F","Type"),("M","Stereo")]
+    // O still works in a narrow window; there's just no room to say so.
+    if a.w >= 84 { keys.push(("O","Open")) }
+    keys.push(("Q","Quit"))
+    let gaps = keys.len()-1
+    let total: u64 = 0
+    for k in keys { total += k.0.len()+1+k.1.len() }
+    // Drop the words before running off the edge.
+    let words = total+gaps <= a.w
+    if !words { total = 0; for k in keys { total += k.0.len() } }
+    let gap = std.num.clamp(batatui.sub(a.w,total)/gaps,1,4)
+    let x = a.x+batatui.sub(a.w,total+gap*gaps)/2
+    for k in keys {
+        put(mut b,x,a.y,k.0.len(),k.0,batatui.Style { fg: ink(), bg: brass(), add: batatui.BOLD })
+        x += k.0.len()
+        if words { put(mut b,x+1,a.y,k.1.len(),k.1,on_ink(parchment())); x += k.1.len()+1 }
+        x += gap
+    }
+}
+/// One character of 2 by 4 fine dots. `bits` follows the Braille block's order.
+priv fn braille(bits: u64) -> str { std.text.from_scalar((0x2800+bits).to_u32()) }
+priv fn dot_bit(side: u64, from_top: u64) -> u64 {
+    let left: Vec<u64> = [1,2,4,64]
+    let right: Vec<u64> = [8,16,32,128]
+    if side == 0 { left[from_top] } else { right[from_top] }
+}
+priv fn turn_look(t: Turn) -> (str,str,batatui.Color) {
+    match t {
+        .Rise => ("↗","it rose",brass_light())
+        .Fall => ("↘","it fell",verd_light())
+        .Level => ("→","it stayed level",parchment())
+    }
+}
+priv fn seconds(ms: u64) -> str { "${ms/1000}.${ms/100%10}s" }
+/// The voice's pitch as a moving line, newest on the right. The dotted line is
+/// this voice's own usual pitch, so it suits any speaker.
+priv fn draw_pitch(mut b: batatui.Buffer, a: batatui.Rect, c: Coach) {
+    let left: u64 = 7
+    let w = a.w-left
+    let h = a.h-2
+    let top = a.y+1
+    let tall = h*4
+    for y in 0..h { put(mut b,a.x+left-1,top+y,1,"│",on_ink(bronze_dark())) }
+    put(mut b,a.x,top,left-2,"high",on_ink(brass_dark()))
+    put(mut b,a.x,top+h/2,left-1,"usual",on_ink(brass_dark()))
+    put(mut b,a.x,top+h-1,left-2,"low",on_ink(brass_dark()))
+    for i in 0..w { b.set(a.x+left+i,top+h/2,"┈",on_ink(bronze_dark())) }
+    // Whole steps, so the picture doesn't tremble as the usual pitch settles.
+    let centre = (c.share(0.5)+0.5).floor()
+    let gone = c.made-c.dots.len()
+    let end = (c.made+1)/2
+    let last: f64 = -1.0
+    for i in 0..w {
+        if end+i < w { continue }
+        let cell = end+i-w
+        let cells: Vec<u64> = []
+        for _ in 0..h { cells.push(0) }
+        let any = false
+        for side in 0..2u64 {
+            let at = cell*2+side
+            let v = if at >= gone && at < c.made { c.dots[at-gone] } else { -1.0 }
+            if v < 0.0 { last = -1.0; continue }
+            let y = (std.num.clamp((centre+REACH-v)/(2.0*REACH),0.0,1.0)*(tall-2).to_f64()+0.5).to_u64()
+            // Join it to the dot before, unless the voice leapt.
+            let from = y
+            let to = y+1
+            if last >= 0.0 {
+                let was = last.to_u64()
+                if was < y && y-was < tall/3 { from = was+1 }
+                if was > y && was-y < tall/3 { to = std.num.max(was,y+1) }
+            }
+            for k in from..to+1 { if k < tall { cells[k/4] += dot_bit(side,k%4) } }
+            last = y.to_f64()
+            any = true
+        }
+        if !any { continue }
+        let age = 0.35+0.65*(i+1).to_f64()/w.to_f64()
+        for y in 0..h {
+            if cells[y] == 0 { continue }
+            let colour = mix(brass_light(),verd_light(),y.to_f64()/h.to_f64())
+            b.set(a.x+left+i,top+y,braille(cells[y]),bold(mix(ink(),colour,age)))
+        }
+    }
+    for m in c.marks {
+        let cell = m.dot/2
+        if cell+w < end || cell >= end { continue }
+        let x = a.x+left+cell+w-end
+        let (arrow, _, colour) = turn_look(m.turn)
+        b.set(x,a.y,arrow,bold(colour))
+        if m.pause_ms > 0 { put(mut b,x,a.y+a.h-1,batatui.sub(a.right(),x),seconds(m.pause_ms),on_ink(brass_dark())) }
+    }
+}
+priv fn tenth(v: f64) -> str { let n = (v*10.0+0.5).to_u64(); "${n/10}.${n%10}" }
+priv fn draw_coach(mut b: batatui.Buffer, a: batatui.Rect, r: Recorder) {
+    let c = r.coach
+    put(mut b,a.x+1,a.y+2,10,clock_text(r.ms),bold(brass_light()))
+    let w = batatui.sub(a.w,24)
+    let lit = (meter_pos(r.level)*w.to_f64()+0.5).to_u64()
+    for i in 0..w {
+        let colour = meter_colour(i.to_f64()/w.to_f64())
+        if i < lit { b.set(a.x+12+i,a.y+2,"█",on_ink(colour)) }
+        else { b.set(a.x+12+i,a.y+2,"─",on_ink(mix(colour,ink(),0.72))) }
+    }
+    b.label(batatui.rect(a.x+a.w-12,a.y+2,12,1),db_text(r.peak),.Right,bold(brass_light()))
+    rule(mut b,a,a.y+4,"YOUR VOICE")
+    if !c.marks.is_empty() {
+        let (arrow, word, colour) = turn_look(c.marks[c.marks.len()-1].turn)
+        let say = " Last phrase: $word $arrow "
+        put(mut b,a.x+batatui.sub(a.w,batatui.width(say)+2),a.y+4,batatui.width(say),say,bold(colour))
+    }
+    let pane = batatui.rect(a.x,a.y+5,a.w,a.h-11)
+    draw_pitch(mut b,pane,c)
+    if c.made == 0 {
+        b.label(batatui.rect(a.x+7,pane.y+pane.h/2-1,a.w-7,1),"Press Space and speak",.Center,on_ink(verdigris()))
+    }
+    let y = pane.y+pane.h
+    rule(mut b,a,y,"SO FAR")
+    let voice = "–"
+    if c.has_voice() {
+        let far = c.travel()
+        voice = "${(hertz(c.share(0.5))+0.5).to_u64()} Hz · ${if far < 5.0 { "level" } else if far < 9.0 { "varied" } else { "lively" }}"
+    }
+    let pace = "–"
+    let rate = if r.state == .Recording { c.pace_now() } else { c.pace() }
+    if rate > 0.0 { pace = "${tenth(rate)} syllables/s · ${if rate < 3.5 { "slow" } else if rate < 5.5 { "steady" } else { "brisk" }}" }
+    let rest = if c.pauses == 0 { "none" } else { "${c.pauses} · longest ${seconds(c.longest_ms)}" }
+    let half = a.w/2
+    for cell in [(0u64,1u64,"Pitch",voice),(half,1,"Pace",pace),(0,2,"Pauses",rest),(half,2,"Endings","↗ ${c.rises}   ↘ ${c.falls}   → ${c.levels}")] {
+        put(mut b,a.x+1+cell.0,y+cell.1,8,cell.2,on_ink(brass_dark()))
+        put(mut b,a.x+9+cell.0,y+cell.1,batatui.sub(half,10),cell.3,on_ink(parchment()))
+    }
+}
+pub fn draw(mut b: batatui.Buffer, r: Recorder) {
+    let all = b.area
+    b.paint(all,on_ink(parchment()))
+    if all.w < MIN_W || all.h < MIN_H {
+        b.label(all.row(all.h/2),"Please make the window at least $MIN_W by $MIN_H",.Center,bold(brass_light()))
+        return
+    }
+    let frame = all.centered(MAX_W,MAX_H)
+    batatui.Block {
+        kind: .Double, border_style: on_ink(brass()), style: on_ink(parchment()), title_alignment: .Center
+        titles: [batatui.rich([batatui.span(" ❖ ",on_ink(bronze())),batatui.span("ÆTHEL VOICE RECORDER",bold(brass_light())),
+            batatui.span(" · BLOOD",bold(ember())),
+            batatui.span(" ❖ ",on_ink(bronze()))])]
+        bottom_titles: [batatui.rich([batatui.span(r.footer,on_ink(brass_dark()))])]
+    }.render(frame,mut b)
+    let a = frame.inner(3,1)
+    b.label(a.row(a.h-2),r.note,.Center,on_ink(verd_light()))
+    draw_keys(mut b,a.row(a.h-1))
+    draw_status(mut b,a.row(0),r)
+    if r.coaching { draw_coach(mut b,a,r); return }
+    // Rows: status, clock, meter and keys are fixed; wave and list share the rest.
+    let spare = a.h-15
+    let wave_h = batatui.max(spare/2/2*2,2)
+    let list_h = spare-wave_h
+    draw_clock(mut b,batatui.rect(a.x,a.y+2,a.w,5),r)
+    rule(mut b,a,a.y+8,"INPUT LEVEL")
+    draw_meter(mut b,batatui.rect(a.x,a.y+9,a.w,3),r)
+    draw_wave(mut b,batatui.rect(a.x,a.y+12,a.w,wave_h),r)
+    rule(mut b,a,a.y+12+wave_h,"THIS SESSION")
+    draw_takes(mut b,batatui.rect(a.x,a.y+13+wave_h,a.w,list_h),r)
+}
+
+priv fn picture(w: u64, h: u64, r: Recorder) -> str {
+    let b = batatui.Buffer.new(batatui.rect(0,0,w,h))
+    draw(mut b,r)
+    b.plain()
+}
+/// A take in progress with made-up sound, for the tests and the still picture.
+pub fn pretend() -> Recorder {
+    let r = Recorder { mics: [Mic { id: "", label: "USB PnP Audio Device Mono" }] }
+    let ms: u64 = 48200
+    for n in ["pretend_one","pretend_two"] {
+        r.keep(Take { name: "$n.flac", path: "", ms, format: "FLAC", channels: "mono" })
+        ms += 83500
+    }
+    r.state = .Recording
+    r.note = "Recording"
+    r.footer = " Blood edition · a still picture with made-up sound "
+    for i in 1..1661 {
+        let v = pretend_level(i.to_f64()*0.05)
+        r.hear(50,std.num.min(v*2.4,1.0),[v],i*50)
+    }
+    // A question, a statement and a flat phrase, hummed.
+    for p in [(100.0f64,92.0f64),(95.0,150.0),(130.0,125.0),(125.0,85.0),(100.0,102.0),(105.0,140.0)] {
+        r.coach.hear(hum(p.0,p.1,900),1)
+        r.coach.hear(hush_bytes(450),1)
+    }
+    r
+}
+test "every size draws without a trap, and small windows ask for room" {
+    let r = pretend()
+    for coaching in [false,true] {
+        r.coaching = coaching
+        for w in 1..130 {
+            for h in 1..45 {
+                let page = picture(w,h,r)
+                if w >= MIN_W && h >= MIN_H { assert page.contains("RECORDING") && page.contains("Space") }
+            }
+        }
+    }
+    assert picture(60,20,r).contains("Please make the window")
+}
+test "a standard 80 by 24 terminal shows every part" {
+    let r = pretend()
+    let page = picture(80,24,r)
+    for part in ["RECORDING","BLOOD","INPUT LEVEL","THIS SESSION","pretend_two.flac","02:11.7","Quit","USB PnP","FLAC"] {
+        assert page.contains(part)
+    }
+}
+test "the coach fits a standard terminal, before and during a take" {
+    let r = pretend()
+    r.coaching = true
+    let page = picture(80,24,r)
+    for part in ["RECORDING","YOUR VOICE","usual","SO FAR","it rose ↗","Pace","syllables/s","0.4s","Voice","Quit"] { assert page.contains(part) }
+    assert picture(80,24,Recorder { coaching: true }).contains("Press Space and speak")
+}
+test "long device names are shortened, not the settings after them" {
+    assert short("Desk",10) == "Desk"
+    assert short("Built-in Æther Microphone",10) == "Built-in …"
+    let r = pretend()
+    r.mics[0].label = "A very long microphone name that would never fit in the space there is"
+    r.source = .Both
+    assert picture(64,23,r).contains("FLAC · mono")
+}

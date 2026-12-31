@@ -1,0 +1,424 @@
+namespace app
+
+// The voice coach's ear. It works out pitch, pace, pauses and phrase endings
+// from the sound as it arrives. It touches no sound device or file.
+
+/// The sums run on 8,000 samples a second, plenty for the pitch of a voice.
+priv const SHRINK: u64 = 6
+priv const LOW_RATE: f64 = 8000.0
+/// A new look every hundredth of a second.
+priv const HOP: u64 = 80
+priv const HOP_MS: u64 = 10
+priv const WINDOW: u64 = 256
+/// Voices from 60 to 500 Hz: deep men to young children.
+priv const MIN_LAG: u64 = 16
+priv const MAX_LAG: u64 = 133
+priv const SPAN: u64 = WINDOW+MAX_LAG+1
+/// One dot of the drawn line covers four looks, 40 ms.
+priv const LOOKS: u64 = 4
+pub const DOT_MS: u64 = 40
+priv const KEEP_DOTS: u64 = 600
+priv const KEEP_MARKS: u64 = 60
+/// A shorter gap is just a "p" or a "t".
+priv const PAUSE_MS: u64 = 250
+/// The part of a phrase that says whether it rises or falls.
+priv const TAIL_MS: u64 = 500
+/// How far the voice must move, in semitones, to count as a rise or fall.
+priv const TURN: f64 = 1.5
+/// How deep a dip in decibels parts two syllables.
+priv const DIP: f64 = 1.5
+/// See `Coach.doubtful`: semitones from the usual pitch, and the match needed there.
+priv const FAR: f64 = 5.0
+priv const CLEAN: f64 = 0.15
+/// The live pace mostly reflects this much of the latest speech.
+priv const PACE_MS: f64 = 3000.0
+/// Pitch is counted in half semitones above 55 Hz.
+priv const BINS: u64 = 80
+
+@derive(Copy, Eq)
+pub enum Turn { Rise, Fall, Level }
+/// A phrase's end: which dot it fell on, which way it went, and the pause after it.
+@derive(Copy)
+pub struct Mark { pub dot: u64, pub turn: Turn, pub pause_ms: u64 }
+
+pub struct Coach {
+    /// Pitch in semitones above 55 Hz, or below zero where there is none.
+    pub dots: Vec<f64> = []
+    /// Dots ever made, including those since dropped from `dots`.
+    pub made: u64 = 0
+    pub marks: Vec<Mark> = []
+    pub syllables: u64 = 0
+    pub pauses: u64 = 0
+    pub longest_ms: u64 = 0
+    pub rises: u64 = 0
+    pub falls: u64 = 0
+    pub levels: u64 = 0
+    pub speech_ms: u64 = 0
+    priv counts: Vec<u64> = []
+    priv voiced: u64 = 0
+    priv sum: f64 = 0.0
+    priv summed: u64 = 0
+    priv x1: f64 = 0.0
+    priv x2: f64 = 0.0
+    priv y1: f64 = 0.0
+    priv y2: f64 = 0.0
+    priv wait: Vec<f64> = []
+    /// The same sound with only the band where vowels are strong, 300 to 900 Hz.
+    priv vowels: Vec<f64> = []
+    priv v1: f64 = 0.0
+    priv v2: f64 = 0.0
+    priv looks: u64 = 0
+    priv raw: Vec<f64> = []
+    priv dot: Vec<f64> = []
+    /// Recent pitches with their times, for the ending of the phrase.
+    priv tail: Vec<(u64,f64)> = []
+    priv noise: f64 = -50.0
+    priv loud: f64 = -40.0
+    priv quiet_ms: u64 = 0
+    priv talking: bool = false
+    /// Loudness hills and valleys, for counting syllables.
+    priv top: f64 = -90.0
+    priv low: f64 = -90.0
+    priv sung: bool = false
+    priv counted: bool = true
+    priv recent: f64 = 0.0
+    priv recent_ms: f64 = 0.0
+}
+
+/// Average loudness of one window, in decibels.
+priv fn loudness(d: [f64]) -> f64 {
+    let power: f64 = 0.0
+    for i in 0..WINDOW { power += d[i]*d[i] }
+    power = power/WINDOW.to_f64()
+    if power < 0.000000001 { -90.0 } else { power.log10()*10.0 }
+}
+/// Average loudness in decibels, the pitch in Hz (0 when there is none), and how
+/// poor the match was (0 is perfect).
+/// The pitch is found by the YIN method: slide the sound along itself and look
+/// for the first shift at which it matches.
+priv fn look(d: [f64]) -> (f64,f64,f64) {
+    let db = loudness(d)
+    if db < -65.0 { return (db,0.0,1.0) }
+    let miss = Vec.with_capacity<f64>(MAX_LAG+1)
+    miss.push(1.0)
+    let total: f64 = 0.0
+    for lag in 1..MAX_LAG+1 {
+        let sum: f64 = 0.0
+        for i in 0..WINDOW { let gap = d[i]-d[i+lag]; sum += gap*gap }
+        total += sum
+        miss.push(if total > 0.0 { sum*lag.to_f64()/total } else { 1.0 })
+    }
+    let lag = MIN_LAG
+    while lag < MAX_LAG && miss[lag] > 0.15 { lag += 1 }
+    if lag == MAX_LAG {
+        // No clean match. Take the best one if it is still a fair one.
+        lag = MIN_LAG
+        for i in MIN_LAG..MAX_LAG { if miss[i] < miss[lag] { lag = i } }
+        if miss[lag] > 0.45 { return (db,0.0,1.0) }
+    }
+    while lag+1 < MAX_LAG && miss[lag+1] < miss[lag] { lag += 1 }
+    let a = miss[lag-1]
+    let b = miss[lag]
+    let c = miss[lag+1]
+    let bend = a-2.0*b+c
+    let nudge = if bend > 0.0 { std.num.clamp((a-c)/(2.0*bend),-0.5,0.5) } else { 0.0 }
+    (db,LOW_RATE/(lag.to_f64()+nudge),b)
+}
+priv fn semitones(hz: f64) -> f64 { (hz/55.0).log10()*39.86313713864835 }
+pub fn hertz(st: f64) -> f64 { 55.0*(2.0f64).pow(st/12.0) }
+/// The middle pitch of the last five looks, or none if most had none. This
+/// removes one-off slips.
+priv fn steady(raw: Vec<f64>) -> f64 {
+    let good = Vec.new<f64>()
+    for v in raw {
+        if v <= 0.0 { continue }
+        let at = good.len()
+        while at > 0 && good[at-1] > v { at -= 1 }
+        good.insert(at,v) ?? ()
+    }
+    if good.len() < 3 { 0.0 } else { good[good.len()/2] }
+}
+/// How many semitones the last stretch of a phrase climbs, by its best straight line.
+priv fn climb(tail: Vec<(u64,f64)>) -> f64 {
+    if tail.len() < 8 { return 0.0 }
+    let n = tail.len().to_f64()
+    let first = tail[0].0
+    let mt: f64 = 0.0
+    let mv: f64 = 0.0
+    for p in tail { mt += (p.0-first).to_f64()/n; mv += p.1/n }
+    let over: f64 = 0.0
+    let under: f64 = 0.0
+    for p in tail {
+        let t = (p.0-first).to_f64()-mt
+        over += t*(p.1-mv)
+        under += t*t
+    }
+    if under <= 0.0 { return 0.0 }
+    over/under*(tail[tail.len()-1].0-first).to_f64()
+}
+
+/// Take in sound as it arrives, in pieces of any size.
+pub fn Coach.hear(mut c: Coach, d: [u8], channels: u64) {
+    let at: u64 = 0
+    while at+1 < d.len() {
+        c.sum += sample_at(d,at).to_f64()
+        c.summed += 1
+        at += 2
+        if c.summed < SHRINK*channels { continue }
+        let x = c.sum/(c.summed.to_f64()*32768.0)
+        c.sum = 0.0
+        c.summed = 0
+        // Take out rumble below 60 Hz, as the old recorder's analysis does.
+        let y = 0.9672273*(x-2.0*c.x1+c.x2)+1.9333806*c.y1-0.9355288*c.y2
+        let v = 0.193599606*(y-c.y2)+1.477849113*c.v1-0.612800788*c.v2
+        c.v2 = c.v1
+        c.v1 = v
+        c.vowels.push(v)
+        c.x2 = c.x1
+        c.x1 = x
+        c.y2 = c.y1
+        c.y1 = y
+        c.wait.push(y)
+    }
+    let from: u64 = 0
+    while from+SPAN <= c.wait.len() {
+        let (db, found, poor) = look(c.wait[from..from+SPAN])
+        let hz = if c.doubtful(found,poor) { 0.0 } else { found }
+        c.step(db,loudness(c.vowels[from..from+WINDOW]),hz)
+        from += HOP
+    }
+    if from > 0 { c.wait = c.wait.slice(from,c.wait.len()); c.vowels = c.vowels.slice(from,c.vowels.len()) }
+}
+/// A voice trailing off can croak, which looks like a leap in pitch. Believe a
+/// pitch far from this voice's usual one only when the match is a clean one.
+priv fn Coach.doubtful(c: Coach, hz: f64, poor: f64) -> bool {
+    if hz <= 0.0 || poor < CLEAN || !c.has_voice() { return false }
+    (semitones(hz)-c.share(0.5)).abs() > FAR
+}
+/// Take in one look, a hundredth of a second.
+priv fn Coach.step(mut c: Coach, db: f64, vowel_db: f64, hz: f64) {
+    c.looks += 1
+    let now = c.looks*HOP_MS
+    // Speech is what stands clear of both the room's noise and this voice's own
+    // loudness. Both are learned as we go.
+    c.noise = std.num.min(db,c.noise+0.02)
+    c.loud = std.num.max(std.num.max(db,c.loud-0.01),-40.0)
+    let gate = std.num.max(std.num.max(c.noise+10.0,c.loud-30.0),-55.0)
+    let speech = db > gate
+    c.raw.push(if speech { hz } else { 0.0 })
+    if c.raw.len() > 5 { c.raw = c.raw.slice(1,6) }
+    let clear = steady(c.raw)
+    let pitch = if clear > 0.0 { semitones(clear) } else { -1.0 }
+    c.beat(vowel_db,speech && hz > 0.0)
+    if speech {
+        if !c.talking && c.speech_ms > 0 { c.resumed() }
+        c.talking = true
+        c.quiet_ms = 0
+        c.speech_ms += HOP_MS
+        let fade = 1.0-HOP_MS.to_f64()/PACE_MS
+        c.recent = c.recent*fade
+        c.recent_ms = c.recent_ms*fade+HOP_MS.to_f64()
+    } else {
+        c.quiet_ms += HOP_MS
+        if c.talking && c.quiet_ms >= PAUSE_MS { c.phrase_end(PAUSE_MS) }
+    }
+    if pitch >= 0.0 {
+        c.tail.push((now,pitch))
+        let keep: u64 = 0
+        while keep < c.tail.len() && c.tail[keep].0+TAIL_MS < now { keep += 1 }
+        if keep > 0 { c.tail = c.tail.slice(keep,c.tail.len()) }
+        if c.counts.is_empty() { for _ in 0..BINS { c.counts.push(0) } }
+        c.counts[std.num.min((pitch*2.0).to_u64(),BINS-1)] += 1
+        c.voiced += 1
+    }
+    c.dot.push(pitch)
+    if c.dot.len() == LOOKS { c.draw_dot() }
+}
+priv fn Coach.draw_dot(mut c: Coach) {
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    for v in c.dot { if v >= 0.0 { sum += v; n += 1 } }
+    c.dot.clear()
+    c.dots.push(if n*2 >= LOOKS { sum/n.to_f64() } else { -1.0 })
+    c.made += 1
+    if c.dots.len() > 2*KEEP_DOTS { c.dots = c.dots.slice(c.dots.len()-KEEP_DOTS,c.dots.len()) }
+}
+/// Count a syllable at each hill in the vowels' loudness that has a voice in it
+/// and a clear dip on both sides (after de Jong and Wempe).
+priv fn Coach.beat(mut c: Coach, db: f64, voiced: bool) {
+    if c.counted {
+        c.low = std.num.min(c.low,db)
+        if db <= c.low+DIP { return }
+        // Climbing again: a new hill.
+        c.counted = false
+        c.sung = false
+        c.top = db
+    }
+    c.top = std.num.max(c.top,db)
+    c.sung = c.sung || voiced
+    if db >= c.top-DIP { return }
+    if c.sung { c.syllables += 1; c.recent += 1.0 }
+    c.counted = true
+    c.low = db
+}
+priv fn Coach.phrase_end(mut c: Coach, quiet: u64) {
+    c.talking = false
+    // A cough or a click has no pitch, so it is no phrase.
+    if c.tail.len() >= 8 {
+        let up = climb(c.tail)
+        let turn = if up >= TURN { Turn.Rise } else if up <= -TURN { Turn.Fall } else { Turn.Level }
+        match turn {
+            .Rise => { c.rises += 1 }
+            .Fall => { c.falls += 1 }
+            .Level => { c.levels += 1 }
+        }
+        c.marks.push(Mark { dot: batatui.sub(c.made,quiet/DOT_MS), turn, pause_ms: 0 })
+        if c.marks.len() > 2*KEEP_MARKS { c.marks = c.marks.slice(c.marks.len()-KEEP_MARKS,c.marks.len()) }
+    }
+    c.tail = []
+}
+/// Speech has started again, so the pause before it is over and can be counted.
+priv fn Coach.resumed(mut c: Coach) {
+    c.pauses += 1
+    c.longest_ms = std.num.max(c.longest_ms,c.quiet_ms)
+    if !c.marks.is_empty() && c.marks[c.marks.len()-1].pause_ms == 0 {
+        let last = c.marks.len()-1
+        c.marks[last].pause_ms = c.quiet_ms
+    }
+}
+/// The sound has stopped for now. Judge the phrase in hand; the time spent
+/// stopped is not a pause in the speech.
+pub fn Coach.stop(mut c: Coach) {
+    if c.talking { c.phrase_end(c.quiet_ms) }
+    c.quiet_ms = 0
+    c.wait = []
+    c.vowels = []
+    c.raw = []
+}
+/// The made-up voice used by tests and the still picture: a buzz that glides
+/// from one pitch to another, as sound bytes.
+pub fn hum(from: f64, to: f64, ms: u64) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    let turn: f64 = 0.0
+    let n = ms*RATE/1000
+    for i in 0..n {
+        turn += (from+(to-from)*i.to_f64()/n.to_f64())/RATE.to_f64()
+        turn = turn-turn.floor()
+        let a = turn*6.283185307179586
+        let v = ((a.sin()+(a*2.0).sin()*0.6+(a*5.0).sin()*0.4)*4000.0+32768.0).to_u64()
+        let u = (v+32768)%65536
+        d.push((u%256).to_u8())
+        d.push((u/256).to_u8())
+    }
+    d
+}
+pub fn hush_bytes(ms: u64) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    for _ in 0..ms*RATE/1000*2 { d.push(0) }
+    d
+}
+/// The pitch below which this share of the voice falls, in semitones.
+pub fn Coach.share(c: Coach, part: f64) -> f64 {
+    if c.voiced == 0 { return 12.0 }
+    let want = c.voiced.to_f64()*part
+    let seen: u64 = 0
+    for i in 0..BINS {
+        seen += c.counts[i]
+        if seen.to_f64() >= want { return i.to_f64()/2.0+0.25 }
+    }
+    BINS.to_f64()/2.0
+}
+pub fn Coach.has_voice(c: Coach) -> bool { c.voiced >= 20 }
+/// How far the voice travels, in semitones, leaving out the odd extremes.
+pub fn Coach.travel(c: Coach) -> f64 { c.share(0.95)-c.share(0.05) }
+/// Syllables a second over the whole take, not counting pauses.
+pub fn Coach.pace(c: Coach) -> f64 {
+    if c.speech_ms < 1000 { return 0.0 }
+    c.syllables.to_f64()*1000.0/c.speech_ms.to_f64()
+}
+/// The same for the last few seconds of speech, for showing live. It holds
+/// still through a pause.
+pub fn Coach.pace_now(c: Coach) -> f64 {
+    if c.speech_ms < 1000 { return 0.0 }
+    c.recent*1000.0/c.recent_ms
+}
+
+test "a steady pitch is measured to within one part in a hundred, across all voices" {
+    for hz in [70.0f64,77.0,110.0,165.0,220.0,300.0,440.0] {
+        let c = Coach {}
+        c.hear(hum(hz,hz,600),1)
+        let n: u64 = 0
+        for v in c.dots {
+            if v < 0.0 { continue }
+            n += 1
+            assert (hertz(v)/hz-1.0).abs() < 0.01
+        }
+        assert n >= 10
+    }
+}
+test "phrases that rise, fall and stay level are told apart, with the pauses between" {
+    let c = Coach {}
+    c.hear(hush_bytes(300),1)
+    for p in [(100.0f64,150.0f64),(150.0,95.0),(110.0,112.0)] {
+        c.hear(hum(p.0,p.1,700),1)
+        c.hear(hush_bytes(600),1)
+    }
+    c.stop()
+    assert c.marks.len() == 3
+    assert c.marks[0].turn is .Rise && c.marks[1].turn is .Fall && c.marks[2].turn is .Level
+    assert c.rises == 1 && c.falls == 1 && c.levels == 1
+    // The quiet after the last phrase is not a pause between phrases.
+    assert c.pauses == 2 && c.longest_ms >= 540 && c.longest_ms <= 620
+}
+test "the coach hears the same however the sound is cut up, and in stereo" {
+    let d = hum(90.0,140.0,900)
+    d.push_bytes(hush_bytes(400))
+    let whole = Coach {}
+    whole.hear(d,1)
+    let parts = Coach {}
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.num.min(at+334,d.len())
+        parts.hear(d[at..end],1)
+        at = end
+    }
+    let both = Vec.new<u8>()
+    at = 0
+    while at < d.len() { for _ in 0..2 { both.push(d[at]); both.push(d[at+1]) }; at += 2 }
+    let stereo = Coach {}
+    stereo.hear(both,2)
+    assert whole.dots.len() > 25 && whole.dots == parts.dots && whole.dots == stereo.dots
+    assert whole.marks.len() == 1 && parts.marks.len() == 1 && stereo.rises == 1
+}
+test "separate beats are counted as syllables, and hiss is not a voice" {
+    let c = Coach {}
+    for _ in 0..8 { c.hear(hum(120.0,115.0,140),1); c.hear(hush_bytes(80),1) }
+    c.stop()
+    assert c.syllables == 8 && c.pauses == 0 && c.marks.len() == 1
+    let hiss = Vec.new<u8>()
+    let seed: u64 = 12345
+    for _ in 0..RATE {
+        seed = (seed*1103515245+12345)%2147483648
+        hiss.push((seed/65536%256).to_u8())
+        hiss.push((seed/8388608%8).to_u8())
+    }
+    let h = Coach {}
+    h.hear(hiss,1)
+    h.stop()
+    assert h.syllables == 0 && h.marks.is_empty() && !h.has_voice()
+}
+test "a long take does not grow the coach's memory" {
+    let c = Coach {}
+    let d = hum(100.0,140.0,500)
+    d.push_bytes(hush_bytes(300))
+    for _ in 0..150 { c.hear(d,1) }
+    assert c.marks.len() <= 2*KEEP_MARKS && c.dots.len() <= 2*KEEP_DOTS && c.wait.len() < SPAN
+    assert c.made > 2900 && c.rises == 150
+}
+test "a doubtful leap in pitch is ignored, but a clean one is believed" {
+    let c = Coach {}
+    assert !c.doubtful(300.0,0.4)
+    c.hear(hum(100.0,100.0,800),1)
+    assert c.doubtful(200.0,0.4) && c.doubtful(50.0,0.4)
+    assert !c.doubtful(200.0,0.05) && !c.doubtful(110.0,0.4)
+}

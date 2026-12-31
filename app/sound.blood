@@ -1,0 +1,152 @@
+namespace app
+
+/// Sound is always captured as 16-bit samples, 48,000 a second.
+pub const RATE: u64 = 48000
+/// Samples in one column of the wave: a twentieth of a second.
+pub const COLUMN: u64 = 2400
+/// Quietest level the meter shows, in decibels below full scale.
+pub const FLOOR_DB: f64 = 60.0
+
+pub fn frame_bytes(channels: u64) -> u64 { 2*channels }
+pub fn length_ms(bytes: u64, channels: u64) -> u64 { bytes/frame_bytes(channels)*1000/RATE }
+pub fn sample_at(d: [u8], at: u64) -> i64 {
+    let v = d[at].to_i64()+d[at+1].to_i64()*256
+    if v >= 32768 { v-65536 } else { v }
+}
+/// Measures sound as it arrives, in pieces of any size.
+@derive(Copy)
+pub struct Gauge { pub sum: f64 = 0.0, pub count: u64 = 0 }
+/// Returns the loudest sample (0 to 1). Finished columns go into `columns` as average loudness.
+pub fn Gauge.take(mut g: Gauge, d: [u8], channels: u64, mut columns: Vec<f64>) -> f64 {
+    let loudest: i64 = 0
+    let at: u64 = 0
+    while at+1 < d.len() {
+        let v = sample_at(d,at)
+        loudest = std.num.max(loudest,if v < 0 { -v } else { v })
+        let x = v.to_f64()/32768.0
+        g.sum += x*x
+        g.count += 1
+        if g.count == COLUMN*channels {
+            columns.push((g.sum/g.count.to_f64()).sqrt())
+            g.sum = 0.0
+            g.count = 0
+        }
+        at += 2
+    }
+    loudest.to_f64()/32768.0
+}
+/// Average two mono pieces, sample by sample, so the sum can never clip.
+pub fn mix_mono(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(a.len())
+    let at: u64 = 0
+    while at+1 < a.len() {
+        let other = if at+1 < b.len() { sample_at(b,at) } else { 0i64 }
+        let v = (sample_at(a,at)+other)/2
+        let u = (if v < 0 { v+65536 } else { v }).to_u64()
+        out.push((u%256).to_u8())
+        out.push((u/256).to_u8())
+        at += 2
+    }
+    out
+}
+/// The 44 bytes that start a WAV file holding `bytes` of 16-bit sound.
+pub fn wav_header(bytes: u64, channels: u64) -> Vec<u8> {
+    let h = Vec.with_capacity<u8>(44)
+    h.push_bytes(b"RIFF")
+    h.push_u32_le((bytes+36).to_u32())
+    h.push_bytes(b"WAVEfmt ")
+    h.push_u32_le(16)
+    h.push_u16_le(1)
+    h.push_u16_le(channels.to_u16())
+    h.push_u32_le(RATE.to_u32())
+    h.push_u32_le((RATE*frame_bytes(channels)).to_u32())
+    h.push_u16_le(frame_bytes(channels).to_u16())
+    h.push_u16_le(16)
+    h.push_bytes(b"data")
+    h.push_u32_le(bytes.to_u32())
+    h
+}
+/// Made-up loudness (0 to 1) at `t` seconds, for the still picture only.
+pub fn pretend_level(t: f64) -> f64 {
+    let phrase = (t*0.9).sin()+(t*0.37+1.0).sin()*0.7
+    if phrase < -0.75 { return 0.002+0.001*(t*31.0).sin().abs() }
+    let syllable = (t*11.0).sin().abs()*0.6+(t*17.3+0.6).sin().abs()*0.4
+    let stress = 0.55+0.45*(t*1.7).sin()
+    std.num.clamp(0.005+0.3*syllable*(0.35+0.65*stress),0.0,1.0)
+}
+/// Where a level sits on the meter, 0 to 1, on a decibel scale.
+pub fn meter_pos(level: f64) -> f64 {
+    if level <= 0.001 { return 0.0 }
+    std.num.clamp((level.log10()*20.0+FLOOR_DB)/FLOOR_DB,0.0,1.0)
+}
+/// Height of the wave for an average loudness. Speech averages about -35 to
+/// -15 dB, so the scale runs from -50 to -6 to give it room to move.
+pub fn wave_pos(level: f64) -> f64 {
+    if level <= 0.001 { return 0.0 }
+    std.num.clamp((level.log10()*20.0+50.0)/44.0,0.0,1.0)
+}
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// MM:SS.t, or HH:MM:SS from an hour on, as the present recorder shows it.
+pub fn clock_text(ms: u64) -> str {
+    let s = ms/1000
+    if s >= 3600 { return "${two(s/3600)}:${two(s/60%60)}:${two(s%60)}" }
+    "${two(s/60)}:${two(s%60)}.${ms/100%10}"
+}
+pub fn db_text(level: f64) -> str {
+    if level <= 0.001 { return "-60.0 dB" }
+    let tenths = std.num.clamp(-level.log10()*200.0+0.5,0.0,600.0).to_u64()
+    if tenths == 0 { return "0.0 dB" }
+    "-${tenths/10}.${tenths%10} dB"
+}
+
+test "clock keeps the present recorder's format" {
+    assert clock_text(0) == "00:00.0"
+    assert clock_text(83456) == "01:23.4"
+    assert clock_text(3599999) == "59:59.9"
+    assert clock_text(3661000) == "01:01:01"
+}
+test "levels land on the decibel scale" {
+    assert meter_pos(0.0) == 0.0
+    assert meter_pos(1.0) == 1.0
+    assert meter_pos(5.0) == 1.0
+    assert db_text(1.0) == "0.0 dB"
+    assert db_text(0.1) == "-20.0 dB"
+    assert db_text(0.0) == "-60.0 dB"
+    assert wave_pos(0.0) == 0.0 && wave_pos(1.0) == 1.0
+}
+test "samples keep their sign, at both extremes" {
+    let d: Vec<u8> = [0,0,255,127,0,128,255,255]
+    assert sample_at(d,0) == 0 && sample_at(d,2) == 32767
+    assert sample_at(d,4) == -32768 && sample_at(d,6) == -1
+}
+test "the gauge gives the same answer however the sound is cut up" {
+    let d = Vec.new<u8>()
+    for i in 0..COLUMN*2 { d.push((i*7%256).to_u8()); d.push((i%40).to_u8()) }
+    let whole = Vec.new<f64>()
+    let g = Gauge {}
+    let loud = g.take(d,1,mut whole)
+    let parts = Vec.new<f64>()
+    let h = Gauge {}
+    let loud_parts: f64 = 0.0
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.num.min(at+334,d.len())
+        loud_parts = std.num.max(loud_parts,h.take(d[at..end],1,mut parts))
+        at = end
+    }
+    assert whole.len() == 2 && parts == whole && loud == loud_parts
+    assert loud > 0.31 && loud < 0.3125
+}
+test "mixing averages, keeps the longer first piece and cannot clip" {
+    let a: Vec<u8> = [255,127,0,128,100,0]
+    let b: Vec<u8> = [255,127,0,128]
+    let m = mix_mono(a,b)
+    assert m.len() == 6
+    assert sample_at(m,0) == 32767 && sample_at(m,2) == -32768 && sample_at(m,4) == 50
+}
+test "a WAV header states its size and shape" {
+    let h = wav_header(192000,2)
+    assert h.len() == 44 && h[22] == 2 && h[34] == 16
+    assert h[40].to_u64()+h[41].to_u64()*256+h[42].to_u64()*65536 == 192000
+    assert length_ms(192000,2) == 1000
+}

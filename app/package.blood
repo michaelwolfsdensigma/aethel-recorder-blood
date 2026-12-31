@@ -1,0 +1,8 @@
+// Files and processes are needed to record and save. There is still no .Net.
+Package {
+    name: "app"
+    entry: "app.main"
+    ffi: Ffi {} // Batatui waits for keys with the C library's poll
+    caps: [.Stdio, .Tty, .Clock, .Env, .Fs, .Process]
+    deps: [Dep { name: "batatui", allow_ffi: true, caps: [.Stdio, .Tty, .Clock, .Env] }]
+}

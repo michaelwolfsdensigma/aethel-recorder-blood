@@ -1,0 +1,9 @@
+// Batatui v0.1.1 (github.com/orhun/batatui at 95bb3ad, MIT, licence beside this file).
+// One change: `pub fn main` is cut from src/main.blood, because Blood 0.0.28 refuses
+// a library whose own main asks for the whole machine.
+Package {
+    name: "batatui"
+    version: "0.1.1"
+    src: "src"
+    ffi: Ffi {}
+}

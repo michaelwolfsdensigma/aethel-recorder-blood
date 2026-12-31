@@ -1,0 +1,313 @@
+namespace app
+
+/// PipeWire's name for "whatever the computer is playing".
+priv const COMPUTER: str = "@DEFAULT_MONITOR@"
+priv const PIECE: u64 = 1048576
+priv const WAV_LIMIT: u64 = 4294967000
+priv const STOP_NS: u64 = 1500000000
+
+pub struct Feed { pub path: str, pub seen: u64 = 0, pub gauge: Gauge = Gauge {} }
+
+/// The sound side. PipeWire's `parec` writes each source straight to a working
+/// file, so a slow or crashed screen cannot lose sound. We read that file back
+/// for the meters, and turn it into the finished recording on save.
+pub linear struct Engine {
+    pub dir: str
+    pub stamp: str
+    pub channels: u64
+    pub feeds: Vec<Feed>
+    pub kids: Vec<std.sys.IoChild>
+    pub player: Vec<std.sys.IoChild>
+}
+pub fn engine(dir: str) -> Engine {
+    Engine { dir: dir.clone(), stamp: "", channels: 1, feeds: []
+        kids: Vec.new_linear<std.sys.IoChild>(), player: Vec.new_linear<std.sys.IoChild>() }
+}
+pub fn work_dir(dir: str) -> str { "$dir/.unfinished" }
+
+/// Microphones, the system's chosen one first. Playback monitors are left out.
+pub fn find_mics(json: str, chosen: str) -> Vec<Mic> {
+    let mics: Vec<Mic> = []
+    let all = std.json.Value.parse(json) catch { std.json.Bad { .. } => return mics }
+    for i in 0..all.len() {
+        let .Some(s) = all.at_view(i) else { continue }
+        let id = text_of(s,"name")
+        if id.is_empty() || id.ends_with(".monitor") { continue }
+        let label = text_of(s,"description")
+        let mic = Mic { id: id.clone(), label: if label.is_empty() { id.clone() } else { move label } }
+        if id == chosen { mics.insert(0,move mic) ?? () } else { mics.push(move mic) }
+    }
+    mics
+}
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+priv fn told(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    out.stdout
+}
+pub fn list_mics() -> Vec<Mic> needs { std.sys.Process, std.sys.Env } {
+    // Tests name a source of their own here, so no microphone is opened.
+    if std.sys.Env.var("AETHEL_BLOOD_SOURCE") is .Some(id) {
+        return [Mic { id: id.clone(), label: "Test source" }]
+    }
+    find_mics(told("pactl",["--format=json","list","sources"]),told("pactl",["get-default-source"]).trim())
+}
+
+priv fn capture(source: str, channels: u64, path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    // If this program dies, the kernel stops the capture too: the microphone never stays on.
+    let cmd = std.sys.command("setpriv")
+    for a in ["--pdeathsig","TERM","parec","--raw","--format=s16le","--rate=$RATE","--channels=$channels",
+        "--latency-msec=30","--client-name=Aethel Recorder Blood","--device=$source"] { cmd.args.push(a.clone()) }
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: path.clone(), append: true }
+        stderr: .Null, own_group: false, reset_sigpipe: false, detached: false })?
+}
+/// Start, or carry on after a pause. Every piece is added to the same working files.
+priv fn Engine.open(mut e: Engine, r: Recorder) needs { std.sys.Process } fails { std.sys.IoError } {
+    errdefer e.hush()
+    if r.source != .Computer {
+        if r.mics.is_empty() { fail std.sys.io(.NotFound,"a microphone") }
+        e.kids.push_linear(capture(r.mics[r.device].id,e.channels,e.feeds[0].path)?)
+    }
+    if r.source != .Mic {
+        e.kids.push_linear(capture(COMPUTER,e.channels,e.feeds[e.feeds.len()-1].path)?)
+    }
+}
+pub fn Engine.begin(mut e: Engine, r: Recorder, stamp: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    e.stop_playing()
+    e.stamp = stamp.clone()
+    e.channels = r.channels()
+    e.feeds = []
+    for f in feeds_for(e.dir,stamp,e.channels,r.source == .Both) { e.feeds.push(f.clone()) }
+    e.open(r)?
+}
+pub fn Engine.resume(mut e: Engine, r: Recorder) needs { std.sys.Process } fails { std.sys.IoError } { e.open(r)? }
+priv fn feeds_for(dir: str, stamp: str, channels: u64, both: bool) -> Vec<Feed> {
+    let base = "${work_dir(dir)}/$stamp.${channels}ch"
+    let feeds: Vec<Feed> = [Feed { path: "$base.raw" }]
+    if both { feeds.push(Feed { path: "$base.second.raw" }) }
+    feeds
+}
+/// Stop every capture and wait until it has gone.
+priv fn Engine.hush(mut e: Engine) needs { std.sys.Process } {
+    let kids = std.mem.replace(mut e.kids,Vec.new_linear<std.sys.IoChild>())
+    kids.drain_with { move kid => stop(move kid) }
+}
+priv fn stop(move kid: std.sys.IoChild) needs { std.sys.Process } {
+    let k = move kid
+    let gone = k.try_wait() ?? .None
+    if gone is .None {
+        std.sys.Process.kill(k.pid().to_u64(),15) ?? ()
+        let _ = k.wait_within(STOP_NS) ?? .None
+    }
+    // Kills it outright if it ignored the polite request.
+    std.sys.IoChild.abort(move k)
+}
+/// A file not made yet is empty. Any other trouble is reported, because an
+/// empty take is thrown away and a real one must never look empty.
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return 0 }
+    std.sys.Fs.stat(path)?.len
+}
+/// Stop the microphone, then make paired sources the same length so they stay
+/// together after a pause. The short one gets silence; nothing is cut.
+pub fn Engine.pause(mut e: Engine) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    e.hush()
+    level_up(e.feeds,e.channels)?
+}
+priv fn level_up(feeds: Vec<Feed>, channels: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let step = frame_bytes(channels)
+    let longest: u64 = 0
+    for f in feeds { longest = std.num.max(longest,size_of(f.path)?) }
+    let want = (longest+step-1)/step*step
+    for f in feeds {
+        if size_of(f.path)? == want { continue }
+        let fd = std.sys.Fs.open(f.path,.ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd,want)?
+    }
+}
+/// Read what has arrived since last time, for the clock, meter and wave.
+pub fn Engine.listen(mut e: Engine, mut r: Recorder, dt: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let loudest: f64 = 0.0
+    let columns = Vec.new<f64>()
+    let step = frame_bytes(e.channels)
+    for i in 0..e.feeds.len() {
+        let there = size_of(e.feeds[i].path)?
+        let from_here = e.feeds[i].seen
+        if there < from_here+step { continue }
+        let want = std.num.min(there-from_here,PIECE)/step*step
+        let fd = std.sys.Fs.open(e.feeds[i].path,.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let heard = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd,from_here,want,mut heard)?/step*step
+        let extra = Vec.new<f64>()
+        let peak = e.feeds[i].gauge.take(heard.view_range(0,n),e.channels,mut extra)
+        loudest = std.num.max(loudest,peak)
+        // With two sources the wave follows the first, as in the present recorder.
+        // So does the coach, which makes it the microphone.
+        if i == 0 {
+            columns = move extra
+            r.coach.hear(heard.view_range(0,n),e.channels)
+        }
+        e.feeds[i].seen = from_here+n
+    }
+    r.hear(dt,loudest,columns,length_ms(e.feeds[0].seen,e.channels))
+}
+/// True if a capture ended by itself: microphone unplugged, disk full and so on.
+pub fn Engine.lost(mut e: Engine) -> bool {
+    for i in 0..e.kids.len() {
+        let gone = e.kids[i].try_wait() ?? .None
+        if gone is .Some(_) { return true }
+    }
+    false
+}
+pub fn Engine.discard(mut e: Engine) needs { std.sys.Process, std.sys.Fs } {
+    e.hush()
+    for f in e.feeds { std.sys.Fs.remove(f.path) ?? () }
+    e.feeds = []
+}
+/// Save the open take. If anything fails, the working files stay for another try.
+pub fn Engine.save(mut e: Engine, format: str, name: str) -> Option<Take> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    e.pause()?
+    let take = finish(e.dir,e.feeds,e.channels,format,name)?
+    e.feeds = []
+    take
+}
+
+priv fn suffix(format: str) -> str {
+    match format { "WAV" => "wav", "OGG" => "ogg", "MP3" => "mp3", _ => "flac" }
+}
+priv fn unused(dir: str, name: str, ext: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$name.$ext"
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? { path = "$dir/${name}_$n.$ext"; n += 1 }
+    path
+}
+/// Turn working files into one finished recording, then remove them. The
+/// recording gets its real name only when it is complete.
+priv fn finish(dir: str, feeds: Vec<Feed>, channels: u64, asked: str, name: str) -> Option<Take> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    level_up(feeds,channels)?
+    let bytes = size_of(feeds[0].path)?
+    if bytes == 0 {
+        for f in feeds { std.sys.Fs.remove(f.path) ?? () }
+        return .None
+    }
+    // A WAV cannot say it is longer than 4 GB (6 hours in stereo), so FLAC takes over.
+    let format = if asked == "WAV" && bytes > WAV_LIMIT { "FLAC" } else { asked.clone() }
+    let ext = suffix(format)
+    let raw = feeds[0].path.clone()
+    let mixed = "${feeds[0].path}.mixed"
+    if feeds.len() == 2 {
+        mix_files(feeds[0].path,feeds[1].path,mixed,bytes)?
+        raw = mixed.clone()
+    }
+    defer { if feeds.len() == 2 { std.sys.Fs.remove(mixed) ?? () } }
+    let part = "${feeds[0].path}.part.$ext"
+    errdefer std.sys.Fs.remove(part) ?? ()
+    if format == "WAV" { write_wav(raw,part,bytes,channels)? } else { encode(raw,part,channels,ext)? }
+    if size_of(part)? == 0 { fail std.sys.io(.UnexpectedEof,part) }
+    let path = unused(dir,name,ext)?
+    std.sys.Fs.rename(part,path)?
+    for f in feeds { std.sys.Fs.remove(f.path) ?? () }
+    .Some(Take { name: path[dir.len()+1..path.len()].clone(), path: path.clone(), ms: length_ms(bytes,channels)
+        format: format.clone(), channels: channel_word(channels) })
+}
+priv fn mix_files(a: str, b: str, to: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let x = std.sys.Fs.open(a,.Read)?
+    defer std.sys.Fs.close_quiet(move x)
+    let y = std.sys.Fs.open(b,.Read)?
+    defer std.sys.Fs.close_quiet(move y)
+    let out = std.sys.Fs.open(to,.Truncate)?
+    defer std.sys.Fs.close_quiet(move out)
+    let at: u64 = 0
+    while at < bytes {
+        let n = std.num.min(PIECE,bytes-at)
+        let p = std.sys.Fs.read_exact_at(x,at,n)?
+        let q = std.sys.Fs.read_exact_at(y,at,n)?
+        std.sys.Fs.write_all(out,mix_mono(p,q))?
+        at += n
+    }
+}
+priv fn write_wav(raw: str, to: str, bytes: u64, channels: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let x = std.sys.Fs.open(raw,.Read)?
+    defer std.sys.Fs.close_quiet(move x)
+    let out = std.sys.Fs.open(to,.Truncate)?
+    defer std.sys.Fs.close_quiet(move out)
+    std.sys.Fs.write_all(out,wav_header(bytes,channels))?
+    let at: u64 = 0
+    while at < bytes {
+        let n = std.num.min(PIECE,bytes-at)
+        std.sys.Fs.write_all(out,std.sys.Fs.read_exact_at(x,at,n)?)?
+        at += n
+    }
+    std.sys.Fs.sync(out,.Stable)?
+}
+priv fn encode(raw: str, to: str, channels: u64, ext: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    let args: Vec<str> = ["-hide_banner","-loglevel","error","-nostdin","-y","-f","s16le","-ar","$RATE","-ac","$channels","-i",raw.clone()]
+    let how: Vec<str> = match ext {
+        "ogg" => ["-c:a","libvorbis","-q:a","5"]
+        "mp3" => ["-c:a","libmp3lame","-q:a","2"]
+        _ => ["-c:a","flac"]
+    }
+    for a in args { cmd.args.push(a.clone()) }
+    for a in how { cmd.args.push(a.clone()) }
+    cmd.args.push(to.clone())
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail std.sys.io(.Invalid,"ffmpeg") }
+}
+/// Rescue takes left behind by a crash or a closed window. Returns those saved.
+pub fn rescue(dir: str) -> Vec<Take> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let saved: Vec<Take> = []
+    let work = work_dir(dir)
+    for f in std.sys.Fs.list(work)? {
+        if !f.name.ends_with("ch.raw") { continue }
+        let stamp = f.name[0..f.name.len()-8].clone()
+        let channels: u64 = if f.name.ends_with(".2ch.raw") { 2 } else { 1 }
+        let both = std.sys.Fs.exists("$work/$stamp.${channels}ch.second.raw")?
+        let got = finish(dir,feeds_for(dir,stamp,channels,both),channels,"WAV","rescued_$stamp")?
+        if got is .Some(take) { saved.push(take.clone()) }
+    }
+    saved
+}
+
+pub fn Engine.stop_playing(mut e: Engine) -> bool needs { std.sys.Process } {
+    let any = false
+    for i in 0..e.player.len() {
+        let gone = e.player[i].try_wait() ?? .None
+        any = any || gone is .None
+    }
+    let old = std.mem.replace(mut e.player,Vec.new_linear<std.sys.IoChild>())
+    old.drain_with { move p => stop(move p) }
+    any
+}
+pub fn Engine.play(mut e: Engine, path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("setpriv")
+    for a in ["--pdeathsig","TERM","pw-play",path.clone()] { cmd.args.push(a.clone()) }
+    e.player.push_linear(std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null
+        own_group: false, reset_sigpipe: false, detached: false })?)
+}
+pub fn show_folder(dir: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("xdg-open")
+    cmd.args.push(dir.clone())
+    let kid = std.sys.spawn_io(cmd,std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null
+        own_group: false, reset_sigpipe: false, detached: true })?
+    match move std.sys.IoChild.detach(move kid) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
+    }
+}
+/// Stop everything. An unsaved take stays in its working files for `rescue`.
+pub fn Engine.close(move e: Engine) needs { std.sys.Process } {
+    let x = move e
+    x.hush()
+    let _ = x.stop_playing()
+    let Engine { kids, player, .. } = move x
+    kids.drain_with { move k => stop(move k) }
+    player.drain_with { move k => stop(move k) }
+}

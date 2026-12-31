@@ -1,0 +1,38 @@
+namespace app
+
+// The Æthel palette, from the present recorder's app.py.
+pub fn ink() -> batatui.Color { .Rgb(10,6,2) }
+pub fn panel() -> batatui.Color { .Rgb(26,15,4) }
+pub fn parchment() -> batatui.Color { .Rgb(245,230,200) }
+pub fn parch_light() -> batatui.Color { .Rgb(255,245,225) }
+pub fn brass() -> batatui.Color { .Rgb(184,134,11) }
+pub fn brass_light() -> batatui.Color { .Rgb(218,175,60) }
+pub fn brass_dark() -> batatui.Color { .Rgb(139,105,20) }
+pub fn bronze() -> batatui.Color { .Rgb(205,127,50) }
+pub fn bronze_dark() -> batatui.Color { .Rgb(110,66,24) }
+pub fn verdigris() -> batatui.Color { .Rgb(46,125,110) }
+pub fn verd_light() -> batatui.Color { .Rgb(70,160,140) }
+pub fn verd_dark() -> batatui.Color { .Rgb(26,77,67) }
+pub fn ember() -> batatui.Color { .Rgb(200,85,61) }
+
+pub fn on_ink(c: batatui.Color) -> batatui.Style { batatui.Style { fg: c, bg: ink() } }
+pub fn bold(c: batatui.Color) -> batatui.Style { batatui.Style { fg: c, bg: ink(), add: batatui.BOLD } }
+
+priv fn mix8(a: u8, b: u8, t: f64) -> u8 {
+    let x = a.to_f64()*(1.0-t)+b.to_f64()*t
+    (x+0.5).to_u64().to_u8()
+}
+pub fn mix(a: batatui.Color, b: batatui.Color, t: f64) -> batatui.Color {
+    let k = std.num.clamp(t,0.0,1.0)
+    match (a, b) {
+        (.Rgb(r,g,u), .Rgb(x,y,z)) => .Rgb(mix8(r,x,k),mix8(g,y,k),mix8(u,z,k))
+        _ => a
+    }
+}
+/// Meter colour at `p` (0 left, 1 right): verdigris, then brass, then ember for "too loud".
+pub fn meter_colour(p: f64) -> batatui.Color {
+    if p < 0.5 { return mix(verdigris(),verd_light(),p*2.0) }
+    if p < 0.75 { return mix(verd_light(),brass_light(),(p-0.5)*4.0) }
+    if p < 0.9 { return brass_light() }
+    mix(bronze(),ember(),(p-0.9)*20.0)
+}

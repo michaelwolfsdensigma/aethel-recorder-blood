@@ -1,0 +1,211 @@
+namespace app
+
+@derive(Copy, Eq)
+pub enum State { Ready, Recording, Paused }
+@derive(Copy, Eq)
+pub enum Source { Mic, Computer, Both }
+/// What a key press asks the engine to do. The keys themselves touch no sound or file.
+@derive(Copy, Eq)
+pub enum Ask { Nothing, Begin, Pause, Resume, Save, Discard, Folder, Play, Quit }
+pub struct Mic { pub id: str, pub label: str }
+pub struct Take { pub name: str, pub path: str, pub ms: u64, pub format: str, pub channels: str }
+
+pub struct Recorder {
+    pub state: State = .Ready
+    pub source: Source = .Mic
+    pub ms: u64 = 0
+    pub level: f64 = 0.0
+    pub peak: f64 = 0.0
+    pub quiet_ms: u64 = 0
+    pub history: Vec<f64> = []
+    pub takes: Vec<Take> = []
+    pub picked: u64 = 0
+    pub mics: Vec<Mic> = []
+    pub device: u64 = 0
+    pub format: u64 = 0
+    pub stereo: bool = false
+    pub sure: bool = false
+    pub note: str = "Press Space to begin"
+    pub footer: str = " Blood edition · experimental "
+    pub blink: bool = true
+    /// Show the voice coach in place of the wave. It listens either way.
+    pub coaching: bool = false
+    pub coach: Coach = Coach {}
+}
+pub fn formats() -> Vec<str> { ["FLAC","WAV","OGG","MP3"] }
+priv const KEEP: u64 = 600
+priv const PEAK_FALL_PER_SECOND: f64 = 0.25
+priv const QUIET: f64 = 0.0005
+priv const QUIET_WARNING_MS: u64 = 3000
+
+/// Both is always mixed to mono and the computer's sound is always stereo,
+/// as in the present recorder.
+pub fn Recorder.channels(r: Recorder) -> u64 {
+    match r.source {
+        .Mic => if r.stereo { 2 } else { 1 }
+        .Computer => 2
+        .Both => 1
+    }
+}
+pub fn channel_word(n: u64) -> str { if n == 2 { "stereo" } else { "mono" } }
+pub fn Recorder.source_text(r: Recorder) -> str {
+    let mic = if r.mics.is_empty() { "no microphone" } else { r.mics[r.device].label.clone() }
+    match r.source { .Mic => mic, .Computer => "Computer sound", .Both => "Computer + $mic" }
+}
+/// Take in what the engine heard: the loudest sample, the wave's new columns,
+/// and the length recorded so far.
+pub fn Recorder.hear(mut r: Recorder, dt: u64, loudest: f64, columns: Vec<f64>, ms: u64) {
+    if r.state != .Recording { return }
+    r.ms = ms
+    for v in columns { r.history.push(v) }
+    if r.history.len() > 2*KEEP {
+        r.history = r.history.slice(r.history.len()-KEEP,r.history.len())
+    }
+    let seconds = dt.to_f64()/1000.0
+    r.level = std.num.max(loudest,r.level*std.num.max(1.0-4.0*seconds,0.0))
+    r.peak = std.num.max(r.level,r.peak-PEAK_FALL_PER_SECOND*seconds)
+    if loudest > QUIET {
+        if r.quiet_ms >= QUIET_WARNING_MS { r.note = "Recording" }
+        r.quiet_ms = 0
+        return
+    }
+    r.quiet_ms += dt
+    if r.quiet_ms >= QUIET_WARNING_MS { r.note = "Only silence is arriving. Is this the right source?" }
+}
+pub fn Recorder.clear(mut r: Recorder) {
+    r.state = .Ready
+    r.ms = 0
+    r.level = 0.0
+    r.peak = 0.0
+    r.quiet_ms = 0
+    r.history = []
+}
+pub fn Recorder.keep(mut r: Recorder, move take: Take) {
+    let all: Vec<Take> = [move take]
+    for old in r.takes { all.push(old.clone()) }
+    r.takes = move all
+    r.picked = 0
+}
+priv fn Recorder.busy(mut r: Recorder) -> bool {
+    if r.state == .Ready { return false }
+    r.note = "Save or discard this take before changing that"
+    true
+}
+priv fn Recorder.toggle(mut r: Recorder, source: Source) {
+    if r.busy() { return }
+    r.source = if r.source == source { .Mic } else { source }
+    r.note = "Recording from: ${r.source_text()}"
+}
+/// Work out what one key asks for.
+pub fn Recorder.press(mut r: Recorder, key: str) -> Ask {
+    let sure = r.sure
+    r.sure = false
+    match key {
+        " " => {
+            return match r.state { .Ready => .Begin, .Recording => .Pause, .Paused => .Resume }
+        }
+        "s" | "S" => { if r.state != .Ready { return .Save } }
+        "x" | "X" => {
+            if r.state == .Ready { return .Nothing }
+            // X sits beside S, and a discarded take cannot be brought back.
+            if sure { return .Discard }
+            r.sure = true
+            r.note = "Press X again to throw this take away"
+        }
+        "d" | "D" => {
+            if !r.busy() && !r.mics.is_empty() {
+                r.source = .Mic
+                r.device = (r.device+1)%r.mics.len()
+                r.note = "Recording from: ${r.source_text()}"
+            }
+        }
+        "a" | "A" => r.toggle(.Computer)
+        "b" | "B" => r.toggle(.Both)
+        "f" | "F" => { if !r.busy() { r.format = (r.format+1)%formats().len(); r.note = "Format changed" } }
+        "m" | "M" => {
+            if r.busy() { return .Nothing }
+            if r.source != .Mic { r.note = "Only the microphone can change channels"; return .Nothing }
+            r.stereo = !r.stereo
+            r.note = "Channels changed"
+        }
+        "v" | "V" => { r.coaching = !r.coaching }
+        "o" | "O" => { return .Folder }
+        "\r" | "\n" => { if r.state == .Ready && !r.takes.is_empty() { return .Play } }
+        "\x1b[A" => { r.picked = batatui.sub(r.picked,1) }
+        "\x1b[B" => { if r.picked+1 < r.takes.len() { r.picked += 1 } }
+        "q" | "Q" => { return .Quit }
+        _ => {}
+    }
+    .Nothing
+}
+
+priv fn sample() -> Recorder {
+    Recorder { mics: [Mic { id: "a", label: "Desk" },Mic { id: "b", label: "Headset" }] }
+}
+test "Space asks to begin, pause and resume by state" {
+    let r = sample()
+    assert r.press(" ") == .Begin
+    r.state = .Recording
+    assert r.press(" ") == .Pause
+    r.state = .Paused
+    assert r.press(" ") == .Resume
+    assert r.press("s") == .Save
+    assert r.press("q") == .Quit
+    r.clear()
+    assert r.press("s") == .Nothing
+}
+test "discard needs X twice in a row" {
+    let r = sample()
+    assert r.press("x") == .Nothing && r.press("x") == .Nothing
+    r.state = .Recording
+    assert r.press("x") == .Nothing
+    assert r.press("x") == .Discard
+    assert r.press("x") == .Nothing
+    assert r.press("f") == .Nothing
+    assert r.press("x") == .Nothing
+}
+test "settings lock while a take is open" {
+    let r = sample()
+    for k in ["d","f","m"] { assert r.press(k) == .Nothing }
+    assert r.device == 1 && r.format == 1 && r.stereo && r.channels() == 2
+    r.state = .Paused
+    for k in ["d","f","m","a","b"] { assert r.press(k) == .Nothing }
+    assert r.device == 1 && r.format == 1 && r.stereo && r.source == .Mic
+}
+test "A and B choose the source and press again to go back" {
+    let r = sample()
+    let _ = r.press("a")
+    assert r.source == .Computer && r.channels() == 2
+    let _ = r.press("b")
+    assert r.source == .Both && r.channels() == 1 && r.source_text() == "Computer + Desk"
+    let _ = r.press("b")
+    assert r.source == .Mic
+}
+test "V swaps the view at any time and changes nothing else" {
+    let r = sample()
+    assert r.press("v") == .Nothing && r.coaching
+    r.state = .Recording
+    assert r.press("V") == .Nothing && !r.coaching && r.state == .Recording
+}
+test "newest take comes first and the picker stays in the list" {
+    let r = sample()
+    assert r.press("\r") == .Nothing
+    for n in ["one","two","three"] {
+        r.keep(Take { name: n.clone(), path: "", ms: 1, format: "WAV", channels: "mono" })
+    }
+    assert r.takes[0].name == "three"
+    for _ in 0..9 { let _ = r.press("\x1b[B") }
+    assert r.picked == 2
+    for _ in 0..9 { let _ = r.press("\x1b[A") }
+    assert r.picked == 0 && r.press("\r") == .Play
+}
+test "a long take does not grow memory, and long silence is pointed out" {
+    let r = sample()
+    r.state = .Recording
+    for i in 0..3000 { r.hear(50,0.5,[0.2],i*50) }
+    assert r.history.len() <= 2*KEEP && r.peak >= r.level && r.quiet_ms == 0
+    for _ in 0..80 { r.hear(50,0.0,[0.0],1) }
+    assert r.note.starts_with("Only silence")
+    r.hear(50,0.4,[0.2],1)
+    assert r.note == "Recording"
+}
