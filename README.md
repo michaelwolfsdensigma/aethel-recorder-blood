@@ -125,6 +125,10 @@ Recordings go to `~/Recordings-Blood`.
 
 </details>
 
+## Licence
+
+[MIT](LICENSE): use it, change it and share it, as long as you keep the copyright notice.
+
 ## Thanks
 
 The screen is drawn with [Batatui](https://github.com/orhun/batatui) by orhun, used under the MIT licence (see `lib/batatui/LICENSE`).
